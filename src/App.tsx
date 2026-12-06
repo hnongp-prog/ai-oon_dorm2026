@@ -13,7 +13,7 @@ import { GoogleGenAI } from '@google/genai';
 // Firebase Imports
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, deleteDoc } from 'firebase/firestore';
+import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json'; // Ensure this exists
 
 // --- Firebase Configuration ---
@@ -238,7 +238,7 @@ const App = () => {
   
   // Building & Floor Tab Navigation States for 'rooms' tab
   const [selectedBuilding, setSelectedBuilding] = useState<string>('');
-  const [selectedFloor, setSelectedFloor] = useState<string>('');
+  const [selectedFloor, setSelectedFloor] = useState<string>('all');
   
   // Billing Tab Filter States
   const [billingSearch, setBillingSearch] = useState<string>('');
@@ -268,7 +268,23 @@ const App = () => {
     name: '', phone: '', slipImage: null
   });
 
-  const [batchConfig, setBatchConfig] = useState({ building: '', startFloor: 1, endFloor: 1, roomsPerFloor: 5, type: 'Fan', price: 3500, imageUrl: '' });
+  const [batchConfig, setBatchConfig] = useState<{
+    building: string;
+    startFloor: number | string;
+    endFloor: number | string;
+    roomsPerFloor: number | string;
+    type: string;
+    price: number | string;
+    imageUrl: string | ArrayBuffer | null;
+  }>({ building: '', startFloor: 1, endFloor: 3, roomsPerFloor: 8, type: 'Fan', price: 3500, imageUrl: '' });
+  const [floorPlans, setFloorPlans] = useState<Array<{ floor: number; roomsCount: number; type: string; price: number }>>([
+    { floor: 1, roomsCount: 8, type: 'Fan', price: 3500 },
+    { floor: 2, roomsCount: 8, type: 'Fan', price: 3500 },
+    { floor: 3, roomsCount: 8, type: 'Fan', price: 3500 }
+  ]);
+  const [isBatchSaving, setIsBatchSaving] = useState<boolean>(false);
+  const [batchError, setBatchError] = useState<string>('');
+  const [batchSuccessBanner, setBatchSuccessBanner] = useState<string>('');
   const [newMeter, setNewMeter] = useState({ roomId: '', prevElec: 0, currElec: '', prevWater: 0, currWater: '' });
   const [newExpense, setNewExpense] = useState({ title: '', amount: '', category: 'General', date: new Date().toISOString().split('T')[0], note: '' });
   const [newMaintenance, setNewMaintenance] = useState({ roomId: '', issue: '', image: null });
@@ -611,12 +627,21 @@ const App = () => {
         setTenantForm(prev => ({ ...prev, idCardImage: compressed }));
         return;
       }
+      if (field === 'room') {
+        try {
+          const compressed = await compressImage(file, 0.2, 800);
+          setBatchConfig(prev => ({ ...prev, imageUrl: compressed }));
+        } catch {
+          const reader = new FileReader();
+          reader.onloadend = () => setBatchConfig(prev => ({ ...prev, imageUrl: reader.result }));
+          reader.readAsDataURL(file);
+        }
+        return;
+      }
 
       const reader = new FileReader();
       reader.onloadend = () => {
-        if (field === 'room') {
-          setBatchConfig({ ...batchConfig, imageUrl: reader.result });
-        } else if (field === 'logo') {
+        if (field === 'logo') {
           handleUpdateConfig({ ...billConfig, logoUrl: reader.result });
         } else if (field === 'qr') {
           handleUpdateConfig({ ...billConfig, qrCodeUrl: reader.result });
@@ -734,63 +759,188 @@ const App = () => {
   };
 
   const handleSingleRoomImageUpload = async (e, roomId, building) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (file) {
-      const reader = new FileReader();
-      reader.onloadend = async () => {
+      try {
+        const compressed = await compressImage(file, 0.2, 800);
         const room = rooms.find(r => r.id === roomId && r.building === building);
         if (room) {
-          await saveRoom({ ...room, image: reader.result });
+          await saveRoom({ ...room, image: compressed });
         }
-      };
-      reader.readAsDataURL(file);
+      } catch {
+        const reader = new FileReader();
+        reader.onloadend = async () => {
+          const room = rooms.find(r => r.id === roomId && r.building === building);
+          if (room) {
+            await saveRoom({ ...room, image: reader.result });
+          }
+        };
+        reader.readAsDataURL(file);
+      }
     }
+  };
+
+  const buildFloorPlansFromConfig = (
+    startF: number,
+    endF: number,
+    defaultRoomsPerFloor: number,
+    defaultType: string,
+    defaultPrice: number,
+    existingPlans: Array<{ floor: number; roomsCount: number; type: string; price: number }> = [],
+    overrideValues = false
+  ) => {
+    if (isNaN(startF) || isNaN(endF) || startF < 1 || endF < startF) return [];
+    const safeEnd = Math.min(endF, startF + 29); // cap at 30 floors per batch UI
+    const plans: Array<{ floor: number; roomsCount: number; type: string; price: number }> = [];
+    for (let f = startF; f <= safeEnd; f++) {
+      const existing = existingPlans.find(p => p.floor === f);
+      if (existing && !overrideValues) {
+        plans.push(existing);
+      } else {
+        plans.push({
+          floor: f,
+          roomsCount: Math.max(1, Math.min(50, defaultRoomsPerFloor || 1)),
+          type: defaultType || 'Fan',
+          price: Math.max(0, defaultPrice || 0)
+        });
+      }
+    }
+    return plans;
+  };
+
+  const updateBatchGlobalConfig = (updates: Partial<typeof batchConfig>, syncMode: 'range' | 'all' | 'none' = 'none') => {
+    setBatchError('');
+    setBatchConfig(prev => {
+      const next = { ...prev, ...updates };
+      if (syncMode === 'range' || syncMode === 'all') {
+        const startF = parseInt(String(next.startFloor), 10);
+        const endF = parseInt(String(next.endFloor), 10);
+        const rPerF = parseInt(String(next.roomsPerFloor), 10) || 1;
+        const p = parseInt(String(next.price), 10) || 0;
+        setFloorPlans(prevPlans =>
+          buildFloorPlansFromConfig(startF, endF, rPerF, next.type, p, prevPlans, syncMode === 'all')
+        );
+      }
+      return next;
+    });
+  };
+
+  const openAddBuildingModal = (prefillBuilding = '', prefillStartFloor = 1, prefillEndFloor = 3) => {
+    const defaultRoomsPerFloor = 8;
+    const defaultType = 'Fan';
+    const defaultPrice = 3500;
+    setBatchError('');
+    setBatchConfig({
+      building: prefillBuilding,
+      startFloor: prefillStartFloor,
+      endFloor: prefillEndFloor,
+      roomsPerFloor: defaultRoomsPerFloor,
+      type: defaultType,
+      price: defaultPrice,
+      imageUrl: ''
+    });
+    setFloorPlans(
+      buildFloorPlansFromConfig(
+        prefillStartFloor,
+        prefillEndFloor,
+        defaultRoomsPerFloor,
+        defaultType,
+        defaultPrice,
+        [],
+        true
+      )
+    );
+    setIsAddModalOpen(true);
   };
 
   const handleAddBatchRooms = async (e) => {
     e.preventDefault();
-    
-    if (!batchConfig.building) {
-      alert("กรุณาระบุชื่อตึก");
+    setBatchError('');
+
+    const cleanBuilding = String(batchConfig.building || '').trim().replace(/\//g, '-');
+    if (!cleanBuilding) {
+      setBatchError('กรุณาระบุชื่อตึก/อาคาร (เช่น ตึก A)');
       return;
     }
 
-    const defaultImg = batchConfig.type === 'Air' 
-      ? 'https://images.unsplash.com/photo-1615874959474-d609969a20ed?auto=format&fit=crop&q=80&w=600'
-      : 'https://images.unsplash.com/photo-1522771739844-6a9f6d5f14af?auto=format&fit=crop&q=80&w=600';
+    const startF = parseInt(String(batchConfig.startFloor), 10);
+    const endF = parseInt(String(batchConfig.endFloor), 10);
+    if (isNaN(startF) || isNaN(endF) || startF < 1 || endF < startF) {
+      setBatchError('กรุณาระบุเลขชั้นเริ่มต้นและสิ้นสุดให้ถูกต้อง (ชั้นเริ่มต้นต้องน้อยกว่าหรือเท่ากับชั้นสิ้นสุด)');
+      return;
+    }
 
-    try {
-      let createdCount = 0;
-      for (let f = parseInt(batchConfig.startFloor); f <= parseInt(batchConfig.endFloor); f++) {
-        for (let r = 1; r <= parseInt(batchConfig.roomsPerFloor); r++) {
-          const roomNum = `${f}${r.toString().padStart(2, '0')}`;
-          if (!rooms.find(rm => rm.id === roomNum && rm.building === batchConfig.building)) {
-            await saveRoom({
-              id: roomNum,
-              building: batchConfig.building,
-              floor: f.toString(),
-              status: 'available',
-              tenant: '-',
-              type: batchConfig.type,
-              price: parseInt(batchConfig.price),
-              image: batchConfig.imageUrl || defaultImg,
-              lastElec: 0,
-              lastWater: 0
-            });
-            createdCount++;
-          }
+    if (floorPlans.length === 0) {
+      setBatchError('ไม่พบรายการชั้นที่ต้องการสร้าง กรุณาตรวจสอบช่วงชั้น');
+      return;
+    }
+
+    const roomsToCreate: Array<Record<string, any>> = [];
+    const createdFloorCounts: Record<number, number> = {};
+
+    for (const plan of floorPlans) {
+      const count = Math.max(0, Math.min(50, parseInt(String(plan.roomsCount), 10) || 0));
+      const roomType = plan.type === 'Air' ? 'Air' : 'Fan';
+      const defaultImg = roomType === 'Air'
+        ? 'https://images.unsplash.com/photo-1615874959474-d609969a20ed?auto=format&fit=crop&q=80&w=600'
+        : 'https://images.unsplash.com/photo-1522771739844-6a9f6d5f14af?auto=format&fit=crop&q=80&w=600';
+      const roomPrice = Math.max(0, parseInt(String(plan.price), 10) || 0);
+
+      for (let r = 1; r <= count; r++) {
+        const roomNum = `${plan.floor}${r.toString().padStart(2, '0')}`;
+        const alreadyExists = rooms.some(rm => rm.id === roomNum && rm.building === cleanBuilding);
+        if (!alreadyExists) {
+          roomsToCreate.push({
+            id: roomNum,
+            building: cleanBuilding,
+            floor: String(plan.floor),
+            status: 'available',
+            tenant: '-',
+            type: roomType,
+            price: roomPrice,
+            image: batchConfig.imageUrl || defaultImg,
+            lastElec: 0,
+            lastWater: 0
+          });
+          createdFloorCounts[plan.floor] = (createdFloorCounts[plan.floor] || 0) + 1;
         }
       }
-      
-      if (createdCount > 0) {
-        alert(`เพิ่มห้องสำเร็จจำนวน ${createdCount} ห้อง`);
-        setIsAddModalOpen(false);
-        setBatchConfig({ building: '', startFloor: 1, endFloor: 1, roomsPerFloor: 5, type: 'Fan', price: 3500, imageUrl: '' });
-      } else {
-        alert("ไม่มีห้องใหม่ถูกเพิ่ม (ห้องอาจมีอยู่แล้ว)");
+    }
+
+    if (roomsToCreate.length === 0) {
+      setBatchError(`ไม่มีห้องใหม่ถูกเพิ่ม เนื่องจากเลขห้องทั้งหมดในอาคาร "${cleanBuilding}" มีอยู่ในระบบแล้ว`);
+      return;
+    }
+
+    setIsBatchSaving(true);
+    try {
+      // Commit in chunks of 400 (Firestore batch limit is 500 writes per batch)
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < roomsToCreate.length; i += CHUNK_SIZE) {
+        const chunk = roomsToCreate.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const roomData of chunk) {
+          const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', `${roomData.building}-${roomData.id}`);
+          batch.set(roomRef, roomData);
+        }
+        await batch.commit();
       }
-    } catch (err) {
-      alert("Error: " + err.message);
+
+      const floorSummary = Object.keys(createdFloorCounts)
+        .map(Number)
+        .sort((a, b) => a - b)
+        .map(f => `ชั้น ${f}: ${createdFloorCounts[f]} ห้อง`)
+        .join(', ');
+
+      setSelectedBuilding(cleanBuilding);
+      setSelectedFloor('all');
+      setBatchSuccessBanner(`เพิ่มอาคาร "${cleanBuilding}" สำเร็จครบทั้งหมด ${roomsToCreate.length} ห้อง (${floorSummary})`);
+      setIsAddModalOpen(false);
+    } catch (err: any) {
+      console.error('Batch create rooms error:', err);
+      setBatchError(`เกิดข้อผิดพลาดในการบันทึกข้อมูล: ${err?.message || 'กรุณาลองใหม่อีกครั้ง'}`);
+    } finally {
+      setIsBatchSaving(false);
     }
   };
 
@@ -1004,8 +1154,18 @@ const App = () => {
         confirmMsg,
         async () => {
             try {
-                for (const r of bldRooms) {
-                    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rooms', `${r.building}-${r.id}`));
+                const CHUNK_SIZE = 400;
+                for (let i = 0; i < bldRooms.length; i += CHUNK_SIZE) {
+                    const chunk = bldRooms.slice(i, i + CHUNK_SIZE);
+                    const batch = writeBatch(db);
+                    for (const r of chunk) {
+                        batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'rooms', `${r.building}-${r.id}`));
+                    }
+                    await batch.commit();
+                }
+                if (selectedBuilding === buildingName) {
+                    setSelectedBuilding('');
+                    setSelectedFloor('all');
                 }
             } catch (err) {
                 handleFirestoreError(err, OperationType.DELETE, `rooms/${buildingName}`);
@@ -2053,36 +2213,321 @@ const App = () => {
           </div>
         )}
 
-        {/* Modal: Add Batch Rooms */}
-        {isAddModalOpen && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-            <div className="bg-white rounded-2xl p-8 max-w-xl w-full shadow-2xl overflow-y-auto max-h-[90vh]">
-              <div className="flex justify-between items-center mb-6"><h2 className="text-xl font-bold flex items-center gap-2"><Plus className="text-blue-600" /> เพิ่มห้องพักรายตึก</h2><button onClick={() => setIsAddModalOpen(false)}><X className="text-gray-400" /></button></div>
-              <form onSubmit={handleAddBatchRooms} className="space-y-4">
-                <div className="grid grid-cols-2 gap-4">
-                  <div><label className="block text-xs font-bold text-gray-500 mb-1">ชื่อตึก/อาคาร</label><input type="text" required placeholder="ตึก A" className="w-full p-2.5 border rounded-xl bg-gray-50" value={batchConfig.building} onChange={e => setBatchConfig({...batchConfig, building: e.target.value})} /></div>
-                  <div><label className="block text-xs font-bold text-gray-500 mb-1">ห้องต่อชั้น</label><input type="number" className="w-full p-2.5 border rounded-xl bg-gray-50" value={batchConfig.roomsPerFloor} onChange={e => setBatchConfig({...batchConfig, roomsPerFloor: e.target.value})} /></div>
-                </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <div><label className="block text-xs font-bold text-gray-500 mb-1">เริ่มชั้น</label><input type="number" className="w-full p-2.5 border rounded-xl bg-gray-50" value={batchConfig.startFloor} onChange={e => setBatchConfig({...batchConfig, startFloor: e.target.value})} /></div>
-                  <div><label className="block text-xs font-bold text-gray-500 mb-1">ถึงชั้น</label><input type="number" className="w-full p-2.5 border rounded-xl bg-gray-50" value={batchConfig.endFloor} onChange={e => setBatchConfig({...batchConfig, endFloor: e.target.value})} /></div>
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-bold text-gray-500 uppercase flex items-center gap-1"><ImageIcon size={12} /> รูปภาพห้องพักอ้างอิง</label>
-                  <div className="relative group border-2 border-dashed rounded-2xl p-4 hover:border-blue-400 bg-gray-50 flex flex-col items-center justify-center gap-2 overflow-hidden">
-                    {batchConfig.imageUrl ? <img src={batchConfig.imageUrl} className="w-full h-48 object-cover rounded-xl shadow-inner" alt="Preview Room" /> : <><Upload className="text-gray-400" size={32} /><span className="text-[10px] text-gray-500 font-bold uppercase">คลิกเพื่อเลือกไฟล์</span></>}
-                    <input type="file" accept="image/*" className="absolute inset-0 opacity-0 cursor-pointer" onChange={(e) => handleFileChange(e, 'room')} />
+        {/* Modal: Add Batch Rooms (Floor-by-Floor Builder) */}
+        {isAddModalOpen && (() => {
+          const cleanBldPreview = String(batchConfig.building || '').trim().replace(/\//g, '-');
+          const totalNewRoomsCount = floorPlans.reduce((sum, plan) => {
+            const count = Math.max(0, Math.min(50, parseInt(String(plan.roomsCount), 10) || 0));
+            let addable = 0;
+            for (let r = 1; r <= count; r++) {
+              const roomNum = `${plan.floor}${r.toString().padStart(2, '0')}`;
+              if (!cleanBldPreview || !rooms.some(rm => rm.id === roomNum && rm.building === cleanBldPreview)) {
+                addable++;
+              }
+            }
+            return sum + addable;
+          }, 0);
+          const buildingExists = Boolean(cleanBldPreview && rooms.some(rm => rm.building === cleanBldPreview));
+
+          return (
+            <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-3 sm:p-4">
+              <div className="bg-white rounded-2xl sm:rounded-3xl p-5 sm:p-7 max-w-2xl w-full shadow-2xl overflow-y-auto max-h-[92vh] border border-gray-100">
+                <div className="flex justify-between items-start gap-3 mb-5 border-b border-gray-100 pb-4">
+                  <div>
+                    <h2 className="text-lg sm:text-xl font-black text-gray-900 flex items-center gap-2">
+                      <Building2 className="text-blue-600 shrink-0" size={22} /> เพิ่มตึก / อาคาร และห้องพักแยกตามชั้น
+                    </h2>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      กำหนดชื่ออาคาร จำนวนชั้น และจำนวนห้องต่อชั้น พร้อมปรับแต่งหรือตรวจสอบรายละเอียดแยกเป็นชั้นๆ ได้ทันที
+                    </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => !isBatchSaving && setIsAddModalOpen(false)}
+                    className="p-1.5 rounded-xl hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors shrink-0"
+                  >
+                    <X size={20} />
+                  </button>
                 </div>
-                <div className="grid grid-cols-2 gap-4 p-4 bg-blue-50 rounded-2xl border">
-                    <select className="p-2.5 border rounded-xl" value={batchConfig.type} onChange={e => setBatchConfig({...batchConfig, type: e.target.value, price: e.target.value === 'Air' ? 4500 : 3500})}><option value="Fan">ห้องพัดลม</option><option value="Air">ห้องแอร์</option></select>
-                    <input type="number" className="p-2.5 border rounded-xl" value={batchConfig.price} onChange={e => setBatchConfig({...batchConfig, price: e.target.value})} />
-                </div>
-                <button type="submit" className="w-full py-3 bg-blue-600 text-white rounded-xl font-bold">ยืนยันการเพิ่มลง Cloud</button>
-              </form>
+
+                <form onSubmit={handleAddBatchRooms} className="space-y-5">
+                  {/* Section 1: Building & Global Defaults */}
+                  <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-4 space-y-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black text-slate-700 uppercase tracking-wide flex items-center gap-1.5">
+                        <Building2 size={14} className="text-blue-600" /> ข้อมูลตึกและค่าเริ่มต้นทุกชั้น
+                      </span>
+                      {buildingExists && (
+                        <span className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
+                          มีตึก "{cleanBldPreview}" อยู่แล้ว (จะเพิ่มเฉพาะห้องที่ยังไม่มี)
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">ชื่อตึก / อาคาร *</label>
+                        <input
+                          type="text"
+                          required
+                          placeholder="เช่น ตึก A หรือ อาคาร 1"
+                          className="w-full p-2.5 text-sm border border-gray-200 rounded-xl bg-white focus:border-blue-500 outline-none"
+                          value={batchConfig.building}
+                          onChange={e => updateBatchGlobalConfig({ building: e.target.value }, 'none')}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">จำนวนห้องต่อชั้น (เริ่มต้น)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={50}
+                          className="w-full p-2.5 text-sm border border-gray-200 rounded-xl bg-white focus:border-blue-500 outline-none"
+                          value={batchConfig.roomsPerFloor}
+                          onChange={e => updateBatchGlobalConfig({ roomsPerFloor: e.target.value }, 'all')}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">เริ่มจากชั้น</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          className="w-full p-2.5 text-sm border border-gray-200 rounded-xl bg-white focus:border-blue-500 outline-none"
+                          value={batchConfig.startFloor}
+                          onChange={e => updateBatchGlobalConfig({ startFloor: e.target.value }, 'range')}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">ถึงชั้น</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={30}
+                          className="w-full p-2.5 text-sm border border-gray-200 rounded-xl bg-white focus:border-blue-500 outline-none"
+                          value={batchConfig.endFloor}
+                          onChange={e => updateBatchGlobalConfig({ endFloor: e.target.value }, 'range')}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">ประเภทห้องเริ่มต้น</label>
+                        <select
+                          className="w-full p-2.5 text-sm border border-gray-200 rounded-xl bg-white focus:border-blue-500 outline-none"
+                          value={batchConfig.type}
+                          onChange={e => {
+                            const nextType = e.target.value;
+                            const nextPrice = nextType === 'Air' ? 4500 : 3500;
+                            updateBatchGlobalConfig({ type: nextType, price: nextPrice }, 'all');
+                          }}
+                        >
+                          <option value="Fan">ห้องพัดลม</option>
+                          <option value="Air">ห้องแอร์</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-gray-600 mb-1">ค่าเช่า/เดือน (฿)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          className="w-full p-2.5 text-sm border border-gray-200 rounded-xl bg-white focus:border-blue-500 outline-none"
+                          value={batchConfig.price}
+                          onChange={e => updateBatchGlobalConfig({ price: e.target.value }, 'all')}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Reference Room Image */}
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-bold text-gray-600 flex items-center gap-1">
+                          <ImageIcon size={13} className="text-blue-600" /> รูปภาพห้องพักอ้างอิง (ใช้ร่วมกันทุกชั้นที่เพิ่ม)
+                        </label>
+                        {batchConfig.imageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setBatchConfig(prev => ({ ...prev, imageUrl: '' }))}
+                            className="text-[11px] font-bold text-rose-600 hover:underline"
+                          >
+                            ลบรูปภาพ
+                          </button>
+                        )}
+                      </div>
+                      <div className="relative group border-2 border-dashed border-gray-300 rounded-xl p-3 hover:border-blue-400 bg-white flex items-center justify-center gap-3 overflow-hidden min-h-[76px]">
+                        {batchConfig.imageUrl ? (
+                          <img src={String(batchConfig.imageUrl)} className="w-full h-36 object-cover rounded-lg" alt="Preview Room" />
+                        ) : (
+                          <div className="flex items-center gap-2 text-gray-400 py-2">
+                            <Upload size={20} />
+                            <span className="text-xs font-semibold">คลิกเพื่อเลือกรูปห้องพัก (ถ้าไม่เลือก ระบบจะใช้รูปมาตรฐานตามประเภทห้อง)</span>
+                          </div>
+                        )}
+                        <input type="file" accept="image/*" className="absolute inset-0 opacity-0 cursor-pointer" onChange={(e) => handleFileChange(e, 'room')} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Section 2: Floor-by-Floor Breakdown & Preview */}
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-black text-gray-800 flex items-center gap-1.5">
+                        <Layers size={15} className="text-indigo-600" />
+                        รายการห้องพักแยกเป็นชั้นๆ ({floorPlans.length} ชั้น · เพิ่มใหม่รวม {totalNewRoomsCount} ห้อง)
+                      </span>
+                      <span className="text-[11px] text-gray-400">ปรับแก้จำนวนห้อง/ประเภท/ราคาเฉพาะบางชั้นได้</span>
+                    </div>
+
+                    {floorPlans.length === 0 ? (
+                      <div className="p-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 text-xs font-semibold text-center">
+                        กรุณาระบุเลขชั้นเริ่มต้นให้น้อยกว่าหรือเท่ากับชั้นสิ้นสุด (เช่น ชั้น 1 ถึง ชั้น 3)
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
+                        {floorPlans.map((plan) => {
+                          const roomCount = Math.max(0, Math.min(50, parseInt(String(plan.roomsCount), 10) || 0));
+                          const floorRoomIds = Array.from({ length: roomCount }, (_, idx) => `${plan.floor}${(idx + 1).toString().padStart(2, '0')}`);
+                          const newOnThisFloor = floorRoomIds.filter(
+                            id => !cleanBldPreview || !rooms.some(rm => rm.id === id && rm.building === cleanBldPreview)
+                          ).length;
+                          const existingOnThisFloor = floorRoomIds.length - newOnThisFloor;
+
+                          return (
+                            <div key={plan.floor} className="rounded-2xl border border-indigo-100 bg-indigo-50/30 p-3 sm:p-3.5 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-black">
+                                    ชั้น {plan.floor}
+                                  </span>
+                                  <span className="text-xs font-bold text-gray-700">
+                                    {roomCount > 0 ? `ห้อง ${floorRoomIds[0]} - ${floorRoomIds[floorRoomIds.length - 1]}` : 'ไม่มีห้อง'}
+                                  </span>
+                                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-white border border-indigo-100 text-indigo-700">
+                                    เพิ่มใหม่ {newOnThisFloor} ห้อง
+                                  </span>
+                                  {existingOnThisFloor > 0 && (
+                                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-gray-100 text-gray-500">
+                                      มีแล้ว {existingOnThisFloor}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg px-2 py-1">
+                                    <span className="text-[10px] font-bold text-gray-500">ห้อง:</span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={50}
+                                      className="w-11 text-xs font-bold text-gray-900 outline-none text-center"
+                                      value={plan.roomsCount}
+                                      onChange={e => {
+                                        const val = parseInt(e.target.value, 10);
+                                        setFloorPlans(prev =>
+                                          prev.map(p => p.floor === plan.floor ? { ...p, roomsCount: isNaN(val) ? 0 : Math.max(0, Math.min(50, val)) } : p)
+                                        );
+                                      }}
+                                    />
+                                  </div>
+                                  <select
+                                    className="text-xs font-bold bg-white border border-gray-200 rounded-lg px-2 py-1 text-gray-800 outline-none"
+                                    value={plan.type}
+                                    onChange={e => {
+                                      const nextType = e.target.value;
+                                      setFloorPlans(prev =>
+                                        prev.map(p => p.floor === plan.floor ? { ...p, type: nextType, price: nextType === 'Air' ? 4500 : 3500 } : p)
+                                      );
+                                    }}
+                                  >
+                                    <option value="Fan">พัดลม</option>
+                                    <option value="Air">แอร์</option>
+                                  </select>
+                                  <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg px-2 py-1">
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      className="w-16 text-xs font-bold text-gray-900 outline-none text-right"
+                                      value={plan.price}
+                                      onChange={e => {
+                                        const val = parseInt(e.target.value, 10);
+                                        setFloorPlans(prev =>
+                                          prev.map(p => p.floor === plan.floor ? { ...p, price: isNaN(val) ? 0 : Math.max(0, val) } : p)
+                                        );
+                                      }}
+                                    />
+                                    <span className="text-[10px] font-bold text-gray-400">฿</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Live Room Number Pills for this Floor */}
+                              {floorRoomIds.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                  {floorRoomIds.map(rId => {
+                                    const exists = Boolean(cleanBldPreview && rooms.some(rm => rm.id === rId && rm.building === cleanBldPreview));
+                                    return (
+                                      <span
+                                        key={rId}
+                                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                                          exists
+                                            ? 'bg-gray-100 text-gray-400 border-gray-200 line-through'
+                                            : 'bg-white text-blue-700 border-blue-200 shadow-2xs'
+                                        }`}
+                                        title={exists ? `ห้อง ${rId} มีอยู่ในตึกนี้แล้ว` : `จะสร้างห้อง ${rId}`}
+                                      >
+                                        {rId}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {batchError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-2">
+                      <AlertCircle size={16} className="shrink-0" />
+                      <span>{batchError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={isBatchSaving}
+                      onClick={() => setIsAddModalOpen(false)}
+                      className="sm:w-1/3 py-3 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl font-bold text-sm transition-colors disabled:opacity-50"
+                    >
+                      ยกเลิก
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isBatchSaving || totalNewRoomsCount === 0}
+                      className="sm:w-2/3 py-3 bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white rounded-xl font-bold text-sm shadow-md shadow-blue-600/20 flex items-center justify-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {isBatchSaving ? (
+                        <>
+                          <Loader2 size={18} className="animate-spin" />
+                          <span>กำลังบันทึก {totalNewRoomsCount} ห้องลง Cloud...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 size={18} />
+                          <span>ยืนยันเพิ่มครบทั้ง {totalNewRoomsCount} ห้อง ({floorPlans.length} ชั้น)</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Modal: Tenant Management */}
         {isTenantModalOpen && (
@@ -2440,7 +2885,7 @@ const App = () => {
           </div>
           <div className="flex items-center gap-2">
             {activeTab === 'rooms' && authRole === 'admin' && (
-              <button onClick={() => setIsAddModalOpen(true)} className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-4 py-2.5 rounded-xl font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition-all w-full sm:w-auto">
+              <button onClick={() => openAddBuildingModal()} className="bg-blue-600 hover:bg-blue-700 active:scale-95 text-white px-4 py-2.5 rounded-xl font-bold text-sm shadow-sm flex items-center justify-center gap-2 transition-all w-full sm:w-auto">
                 <Plus size={18} /> เพิ่มตึก/ห้อง
               </button>
             )}
@@ -2720,7 +3165,7 @@ const App = () => {
         )}
 
         {activeTab === 'rooms' && (() => {
-          const buildingsList = [...new Set(rooms.map(r => r.building))].sort();
+          const buildingsList = [...new Set(rooms.map(r => r.building))].sort((a, b) => String(a).localeCompare(String(b), 'th', { numeric: true }));
           
           if (buildingsList.length === 0) {
             return (
@@ -2738,19 +3183,35 @@ const App = () => {
           const floorsList = Array.from(new Set<string>(bldRooms.map(r => String(r.floor))))
             .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
           
-          const currentFloor = floorsList.includes(selectedFloor) ? selectedFloor : (floorsList[0] || '');
-          const floorRooms = bldRooms.filter(r => String(r.floor) === currentFloor).sort((a, b) => a.id.localeCompare(b.id));
+          const currentFloor = selectedFloor === 'all' || !selectedFloor
+            ? 'all'
+            : (floorsList.includes(selectedFloor) ? selectedFloor : 'all');
+          const floorsToDisplay = currentFloor === 'all' ? floorsList : [currentFloor];
 
-          // Quick statistics for current building & floor
+          // Quick statistics for current building
           const bldTotal = bldRooms.length;
           const bldOccupied = bldRooms.filter(r => r.status === 'occupied').length;
           const bldAvailable = bldRooms.filter(r => r.status === 'available').length;
-          const floorTotal = floorRooms.length;
-          const floorOccupied = floorRooms.filter(r => r.status === 'occupied').length;
-          const floorAvailable = floorRooms.filter(r => r.status === 'available').length;
+          const maxFloorNum = floorsList.length > 0 ? Math.max(...floorsList.map(f => parseInt(f, 10) || 1)) : 0;
 
           return (
             <div className="space-y-4 print:hidden">
+              {batchSuccessBanner && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-2xl flex items-center justify-between gap-3 shadow-xs">
+                  <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+                    <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />
+                    <span>{batchSuccessBanner}</span>
+                  </div>
+                  <button
+                    onClick={() => setBatchSuccessBanner('')}
+                    className="p-1 rounded-lg hover:bg-emerald-100 text-emerald-600 shrink-0"
+                    title="ปิดข้อความ"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              )}
+
               {/* Tab Navigation Card */}
               <div className="bg-white rounded-2xl shadow-sm border border-gray-200/80 p-3 sm:p-4 space-y-3 sm:space-y-4">
                 
@@ -2774,11 +3235,7 @@ const App = () => {
                           key={bld}
                           onClick={() => {
                             setSelectedBuilding(bld);
-                            const nextFloors = Array.from(new Set<string>(rooms.filter(r => r.building === bld).map(r => String(r.floor))))
-                              .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
-                            if (nextFloors.length > 0) {
-                              setSelectedFloor(nextFloors[0]);
-                            }
+                            setSelectedFloor('all');
                           }}
                           className={`flex items-center gap-2 px-3.5 sm:px-4 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all shrink-0 cursor-pointer ${
                             isSelected
@@ -2801,16 +3258,40 @@ const App = () => {
 
                 {/* 2. Floor Tabs Row (within selected building) */}
                 <div className="pt-2 sm:pt-3 border-t border-gray-100 space-y-1.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-[11px] sm:text-xs font-bold text-gray-500 uppercase tracking-wider flex items-center gap-1.5">
                       <Layers size={14} className="text-indigo-600" /> เลือกชั้น (อาคาร {currentBld})
                     </span>
                     <span className="text-[11px] text-gray-400">
-                      ชั้น {currentFloor}: {floorAvailable} ว่าง / {floorOccupied} พัก / รวม {floorTotal} ห้อง
+                      {currentFloor === 'all'
+                        ? `แสดงครบ ${floorsList.length} ชั้น: ว่าง ${bldAvailable} / พัก ${bldOccupied} / รวม ${bldTotal} ห้อง`
+                        : (() => {
+                            const fRooms = bldRooms.filter(r => String(r.floor) === currentFloor);
+                            const fAvail = fRooms.filter(r => r.status === 'available').length;
+                            const fOcc = fRooms.filter(r => r.status === 'occupied').length;
+                            return `ชั้น ${currentFloor}: ${fAvail} ว่าง / ${fOcc} พัก / รวม ${fRooms.length} ห้อง`;
+                          })()}
                     </span>
                   </div>
 
                   <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
+                    <button
+                      onClick={() => setSelectedFloor('all')}
+                      className={`flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs sm:text-sm font-bold transition-all shrink-0 cursor-pointer ${
+                        currentFloor === 'all'
+                          ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/25 ring-2 ring-indigo-600 ring-offset-1'
+                          : 'bg-indigo-50/70 hover:bg-indigo-100/70 text-indigo-900 border border-indigo-100'
+                      }`}
+                    >
+                      <Layers size={14} className={currentFloor === 'all' ? 'text-white' : 'text-indigo-500'} />
+                      <span>ทุกชั้น (แยกเป็นชั้นๆ)</span>
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded font-semibold ${
+                        currentFloor === 'all' ? 'bg-white/20 text-white' : 'bg-white/80 text-indigo-700 border border-indigo-200/60'
+                      }`}>
+                        {floorsList.length} ชั้น
+                      </span>
+                    </button>
+
                     {floorsList.map(flr => {
                       const flrRooms = bldRooms.filter(r => String(r.floor) === flr);
                       const isSelected = currentFloor === flr;
@@ -2840,46 +3321,87 @@ const App = () => {
 
               </div>
 
-              {/* Selected Building & Floor Content Section */}
-              <section className="bg-white rounded-2xl shadow-sm border border-gray-200/80 overflow-hidden">
-                {/* Header with building & floor info and actions */}
-                <div className="bg-gradient-to-r from-gray-900 via-slate-900 to-gray-800 text-white px-4 sm:px-6 py-3.5 sm:py-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                    <div className="p-2 bg-blue-600/90 rounded-xl text-white shadow-xs shrink-0">
-                      <Layers size={18} />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h2 className="font-extrabold text-base sm:text-lg tracking-tight">
-                          อาคาร {currentBld} · ชั้น {currentFloor}
-                        </h2>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-gray-200">
-                          {floorRooms.length} ห้องพัก
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-gray-400 mt-0.5">
-                        อาคาร {currentBld} รวม: {bldTotal} ห้อง (ว่าง {bldAvailable} ห้อง, มีผู้เช่า {bldOccupied} ห้อง)
-                      </p>
-                    </div>
+              {/* Building Overview Action Header */}
+              <div className="bg-gradient-to-r from-gray-900 via-slate-900 to-gray-800 text-white px-4 sm:px-6 py-3.5 sm:py-4 rounded-2xl shadow-sm flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                  <div className="p-2 bg-blue-600/90 rounded-xl text-white shadow-xs shrink-0">
+                    <Building2 size={18} />
                   </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="font-extrabold text-base sm:text-lg tracking-tight">
+                        อาคาร {currentBld}
+                      </h2>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-gray-200">
+                        {floorsList.length} ชั้น · {bldTotal} ห้องพัก
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-400 mt-0.5">
+                      ว่าง {bldAvailable} ห้อง · มีผู้เช่า {bldOccupied} ห้อง
+                    </p>
+                  </div>
+                </div>
 
-                  {authRole === 'admin' && (
+                {authRole === 'admin' && (
+                  <div className="flex items-center gap-2 ml-auto sm:ml-0">
+                    <button
+                      onClick={() => openAddBuildingModal(currentBld, maxFloorNum + 1, maxFloorNum + 1)}
+                      className="px-2.5 sm:px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl flex items-center gap-1.5 text-xs font-bold transition-colors"
+                      title={`เพิ่มชั้นหรือห้องในอาคาร ${currentBld}`}
+                    >
+                      <Plus size={14} /> <span>เพิ่มชั้น/ห้อง</span>
+                    </button>
                     <button 
                       onClick={() => handleDeleteBuilding(currentBld)} 
-                      className="px-2.5 sm:px-3 py-1.5 hover:bg-red-600/90 text-red-200 hover:text-white rounded-xl flex items-center gap-1.5 text-xs font-bold bg-white/10 border border-white/10 transition-colors ml-auto sm:ml-0"
+                      className="px-2.5 sm:px-3 py-1.5 hover:bg-red-600/90 text-red-200 hover:text-white rounded-xl flex items-center gap-1.5 text-xs font-bold bg-white/10 border border-white/10 transition-colors"
                       title={`ลบอาคาร ${currentBld} และห้องพักทั้งหมด`}
                     >
                       <Trash2 size={14} /> <span>ลบตึก {currentBld}</span>
                     </button>
-                  )}
-                </div>
-
-                {floorRooms.length === 0 ? (
-                  <div className="p-8 text-center text-gray-400">
-                    <p className="text-sm">ไม่พบห้องพักในชั้นนี้</p>
                   </div>
-                ) : (
-                  <div>
+                )}
+              </div>
+
+              {/* Floor-by-Floor Sections */}
+              {floorsToDisplay.map(flr => {
+                const floorRooms = bldRooms
+                  .filter(r => String(r.floor) === flr)
+                  .sort((a, b) => String(a.id).localeCompare(String(b.id), undefined, { numeric: true }));
+                const flrAvail = floorRooms.filter(r => r.status === 'available').length;
+                const flrOcc = floorRooms.filter(r => r.status === 'occupied').length;
+
+                return (
+                  <section key={`floor-section-${currentBld}-${flr}`} className="bg-white rounded-2xl shadow-sm border border-gray-200/80 overflow-hidden">
+                    <div className="bg-indigo-50/70 border-b border-indigo-100 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-black flex items-center gap-1.5 shadow-2xs">
+                          <Layers size={13} /> ชั้น {flr}
+                        </span>
+                        <span className="text-xs sm:text-sm font-bold text-gray-800">
+                          อาคาร {currentBld} · {floorRooms.length} ห้องพัก
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px] font-bold">
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-700">ว่าง {flrAvail}</span>
+                        <span className="px-2 py-0.5 rounded-md bg-gray-200/80 text-gray-700">มีผู้เช่า {flrOcc}</span>
+                        {authRole === 'admin' && (
+                          <button
+                            onClick={() => openAddBuildingModal(currentBld, parseInt(flr, 10) || 1, parseInt(flr, 10) || 1)}
+                            className="px-2 py-0.5 rounded-md bg-blue-100 hover:bg-blue-200 text-blue-700 flex items-center gap-1 transition-colors"
+                            title={`เพิ่มห้องในชั้น ${flr}`}
+                          >
+                            <Plus size={12} /> เพิ่มห้อง
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {floorRooms.length === 0 ? (
+                      <div className="p-8 text-center text-gray-400">
+                        <p className="text-sm">ไม่พบห้องพักในชั้นนี้</p>
+                      </div>
+                    ) : (
+                      <div>
                     {/* Desktop Table View */}
                     <div className="hidden md:block overflow-x-auto">
                       <table className="w-full text-left text-sm">
@@ -3119,9 +3641,11 @@ const App = () => {
                         </div>
                       ))}
                     </div>
-                  </div>
-                )}
-              </section>
+                    </div>
+                  )}
+                </section>
+                );
+              })}
             </div>
           );
         })()}
